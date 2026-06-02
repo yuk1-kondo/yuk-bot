@@ -1,0 +1,50 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isAllowedUser() {
+      // TODO: Firebaseデプロイ前に、下のメールアドレスを利用者3人分に置き換えてください。
+      return signedIn() &&
+        request.auth.token.email_verified == true &&
+        request.auth.token.email in [
+          'owner@example.com'
+        ];
+    }
+
+    function isOwner(uid) {
+      return isAllowedUser() && request.auth.uid == uid;
+    }
+
+    match /users/{uid} {
+      allow read, create, update: if isOwner(uid);
+      allow delete: if false;
+    }
+
+    match /conversations/{conversationId} {
+      allow create: if isAllowedUser() && request.resource.data.userId == request.auth.uid;
+      allow read, update, delete: if isAllowedUser() && resource.data.userId == request.auth.uid;
+
+      match /messages/{messageId} {
+        allow create: if isAllowedUser() &&
+          get(/databases/$(database)/documents/conversations/$(conversationId)).data.userId == request.auth.uid;
+        allow read, update, delete: if isAllowedUser() &&
+          get(/databases/$(database)/documents/conversations/$(conversationId)).data.userId == request.auth.uid;
+      }
+    }
+
+    match /knowledge/{knowledgeId} {
+      allow read: if isAllowedUser();
+      allow create: if isAllowedUser() && request.resource.data.ownerId == request.auth.uid;
+      allow update, delete: if isAllowedUser() && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /feedback/{feedbackId} {
+      allow read: if isAllowedUser() && resource.data.userId == request.auth.uid;
+      allow create: if isAllowedUser() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isAllowedUser() && resource.data.userId == request.auth.uid;
+    }
+  }
+}
