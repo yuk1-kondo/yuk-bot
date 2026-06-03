@@ -130,3 +130,63 @@ ${contextBlock}
 # ユーザーの質問
 ${query}`;
 }
+
+
+import type { CustomInstructions } from "./types";
+
+/**
+ * 全部入りプロンプト生成: カスタム指示 + ナレッジ + 質問
+ * ネット検索結果はGemini側のGrounding機能が自動付与するため、ここでは扱わない。
+ */
+export function buildFullPrompt(
+  query: string,
+  contexts: KnowledgeItem[],
+  customInstructions?: CustomInstructions,
+): { prompt: string; usedCustomInstructions: boolean } {
+  const parts: string[] = [];
+  let usedCustomInstructions = false;
+
+  // Layer -1: カスタムインストラクション（最優先で適用）
+  if (customInstructions) {
+    const ci: string[] = [];
+    if (customInstructions.aboutYou?.trim()) {
+      ci.push(`【ユーザーについて】\n${customInstructions.aboutYou.trim()}`);
+    }
+    if (customInstructions.preferences?.trim()) {
+      ci.push(`【回答の好み】\n${customInstructions.preferences.trim()}`);
+    }
+    if (customInstructions.ngList?.trim()) {
+      ci.push(`【NG事項（絶対に守る）】\n${customInstructions.ngList.trim()}`);
+    }
+    if (ci.length > 0) {
+      parts.push(`# カスタムインストラクション\n${ci.join("\n\n")}`);
+      usedCustomInstructions = true;
+    }
+  }
+
+  // Layer 3: ナレッジRAG
+  if (contexts.length > 0) {
+    const contextBlock = contexts
+      .map((item, index) => {
+        const quality = [
+          item.category ? `カテゴリ: ${item.category}` : null,
+          item.tags?.length ? `タグ: ${item.tags.join(", ")}` : null,
+          `優先度: ${item.priority ?? 3}/5`,
+          `信頼度: ${item.confidence ?? 3}/5`,
+        ].filter(Boolean).join(" / ");
+        return `【資料${index + 1}: ${item.title}${item.sourceName ? ` / ${item.sourceName}` : ""}】\n${quality}\n${item.body.slice(0, 3500)}`;
+      })
+      .join("\n\n---\n\n");
+    parts.push(`# ナレッジ参照ルール
+- 下記【独自ナレッジ】に質問への直接的な答えが含まれている場合は、それを最優先の根拠にして回答してください。
+- 含まれていない／無関係な場合は、ナレッジに無理に当てはめず、自然に回答してください。
+- ナレッジを使った場合も、「ナレッジから」「資料には」等のメタな言及はしないでください。
+
+# 独自ナレッジ
+${contextBlock}`);
+  }
+
+  parts.push(`# ユーザーの質問\n${query}`);
+
+  return { prompt: parts.join("\n\n"), usedCustomInstructions };
+}

@@ -31,6 +31,8 @@ import {
   Lightbulb,
   Layers,
   HelpCircle,
+  Globe,
+  UserCog,
   RotateCw,
   Sparkles,
   FileUp,
@@ -55,14 +57,15 @@ import {
 import { toast } from "sonner";
 import { getFirebaseServices, isFirebaseConfigured } from "@/lib/firebase";
 import { isEmailAllowed } from "@/lib/auth";
-import { buildRagPrompt, pickRelevantKnowledge } from "@/lib/rag";
+import { pickRelevantKnowledge, buildFullPrompt } from "@/lib/rag";
+import { shouldUseWebSearch, decideRoute } from "@/lib/router";
 import { computeLightweightRagas, summarizeScore, averageScore } from "@/lib/ragas";
 import { generateAiChunks, type AiChunkDraft } from "@/lib/ai-chunker";
 import { findSimilarKnowledge, detectDuplicateClusters } from "@/lib/dedupe";
 import { buildSuggestions } from "@/lib/suggest";
 import { logUserAction } from "@/lib/logger";
 import { generateFollowUpQuestions } from "@/lib/follow-up";
-import type { ChatMessage, ConversationDoc, FeedbackDoc, FeedbackRating, FeedbackStatus, KnowledgeItem, UserActionDoc } from "@/lib/types";
+import type { ChatMessage, ConversationDoc, FeedbackDoc, FeedbackRating, FeedbackStatus, KnowledgeItem, UserActionDoc, CustomInstructions, WebSearchPreference, GroundingMetadata } from "@/lib/types";
 import { cn, uid } from "@/lib/utils";
 
 type SpeechRecognitionLike = {
@@ -91,6 +94,8 @@ type BotSettings = {
   ragMode: "keyword" | "hybrid-ready";
   botPurpose: string;
   answerStyle: string;
+  webSearchPreference: WebSearchPreference;
+  customInstructions: CustomInstructions;
 };
 
 const PERSONA_PRESETS = {
@@ -123,6 +128,8 @@ const DEFAULT_SETTINGS: BotSettings = {
   ragMode: "keyword",
   botPurpose: PERSONA_PRESETS.alterEgo.botPurpose,
   answerStyle: PERSONA_PRESETS.alterEgo.answerStyle,
+  webSearchPreference: "auto",
+  customInstructions: { aboutYou: "", preferences: "", ngList: "" },
 };
 
 const starterPrompts = [
@@ -179,6 +186,7 @@ export default function GeminiPrototypeApp() {
   const [showSettings, setShowSettings] = useState(false);
   const [showSidebar, setShowSidebar] = useState(false);
   const [highlightedKnowledgeId, setHighlightedKnowledgeId] = useState<string | null>(null);
+  const [oneShotWebSearch, setOneShotWebSearch] = useState(false);
   const [showImproveQueue, setShowImproveQueue] = useState(false);
   const [feedbackByMessageId, setFeedbackByMessageId] = useState<Record<string, FeedbackDoc>>({});
   const [userActions, setUserActions] = useState<UserActionDoc[]>([]);
@@ -335,7 +343,7 @@ export default function GeminiPrototypeApp() {
     return ref.id;
   }
 
-  async function sendMessage(messageText = input, options?: { skipSaveUser?: boolean; existingConversationId?: string }) {
+  async function sendMessage(messageText = input, options?: { skipSaveUser?: boolean; existingConversationId?: string; forceWebSearch?: boolean }) {
     const text = messageText.trim();
     if (!text || loading || !user || !services) return;
     if (!allowed) {
@@ -384,18 +392,51 @@ export default function GeminiPrototypeApp() {
           }),
         ),
       );
-      const basePrompt = buildRagPrompt(text, contexts);
+      // 🌐 ネット検索の使用判定（手動指定 > ユーザー設定 > 自動）
+      const wantWeb = options?.forceWebSearch === true
+        ? true
+        : shouldUseWebSearch(text, contexts.length > 0, botSettings.webSearchPreference);
+      const routeDecision = decideRoute(text, contexts.length > 0);
+      if (user) void logUserAction(user.uid, "route_decision", { context: { route: routeDecision, web: wantWeb, knowledge: contexts.length }, conversationId: cid || undefined });
+
+      const fullPromptResult = buildFullPrompt(text, contexts, botSettings.customInstructions);
       const displayPolicy = "ナレッジを使わない回答では、『ナレッジにない』『資料内には見当たりません』などの前置きは絶対に書かず、通常の回答だけを書く。ナレッジを使ったことの表示はUI側で行うため、本文では自然な回答に徹する。";
-      const prompt = `${basePrompt}\n\n# このボットの目的\n${botSettings.botPurpose}\n\n# 回答スタイル\n${botSettings.answerStyle}\n\n# 表示ポリシー（最優先）\n${displayPolicy}`;
+      const prompt = `${fullPromptResult.prompt}\n\n# このボットの目的\n${botSettings.botPurpose}\n\n# 回答スタイル\n${botSettings.answerStyle}\n\n# 表示ポリシー（最優先）\n${displayPolicy}`;
       citations = contexts.map((item) => item.title);
       citationIds = contexts.map((item) => item.id);
 
-      const streamResult = await services.geminiModel.generateContentStream(prompt, { signal: abortRef.current.signal });
+      const usedCI = fullPromptResult.usedCustomInstructions;
+      if (usedCI && user) void logUserAction(user.uid, "custom_instructions_applied", { conversationId: cid || undefined });
+
+      const modelToUse = wantWeb ? services.geminiModelWithSearch : services.geminiModel;
+      if (wantWeb && user) void logUserAction(user.uid, "web_search_used", { context: { query: text }, conversationId: cid || undefined });
+
+      const streamResult = await modelToUse.generateContentStream(prompt, { signal: abortRef.current.signal });
+      let lastChunkMeta: unknown = null;
       for await (const chunk of streamResult.stream) {
         const piece = chunk.text();
         if (!piece) continue;
         answer += piece;
-        setStreamingMessage({ ...assistantLocal, content: answer, citations, citationIds });
+        // 最終チャンクで grounding metadata 拾う
+        const cand = (chunk as unknown as { candidates?: Array<{ groundingMetadata?: unknown }> }).candidates?.[0];
+        if (cand?.groundingMetadata) lastChunkMeta = cand.groundingMetadata;
+        setStreamingMessage({ ...assistantLocal, content: answer, citations, citationIds, usedWebSearch: wantWeb, usedCustomInstructions: usedCI });
+      }
+
+      // ストリーム完了後の最終レスポンスから groundingMetadata を取り直す
+      let groundingMetadata: GroundingMetadata | undefined;
+      try {
+        const finalResp = await streamResult.response;
+        const finalCand = (finalResp as unknown as { candidates?: Array<{ groundingMetadata?: { webSearchQueries?: string[]; groundingChunks?: Array<{ web?: { uri?: string; title?: string } }> } }> }).candidates?.[0];
+        const meta = finalCand?.groundingMetadata || (lastChunkMeta as { webSearchQueries?: string[]; groundingChunks?: Array<{ web?: { uri?: string; title?: string } }> } | null);
+        if (meta && (meta.webSearchQueries?.length || meta.groundingChunks?.length)) {
+          groundingMetadata = {
+            searchQueries: meta.webSearchQueries || [],
+            chunks: (meta.groundingChunks || []).map((c) => ({ uri: c.web?.uri, title: c.web?.title })).filter((c) => c.uri),
+          };
+        }
+      } catch (error) {
+        console.warn("grounding metadata read failed", error);
       }
 
       if (!answer.trim()) answer = "回答を生成できませんでした。";
@@ -405,9 +446,12 @@ export default function GeminiPrototypeApp() {
         content: answer,
         citations,
         citationIds,
+        usedWebSearch: wantWeb,
+        usedCustomInstructions: usedCI,
         createdAt: Date.now(),
       };
       if (Object.keys(ragasScore).length > 0) assistantPayload.ragasScore = ragasScore;
+      if (groundingMetadata) assistantPayload.groundingMetadata = groundingMetadata;
       await addDoc(collection(services.db, "conversations", cid, "messages"), assistantPayload);
       await updateDoc(doc(services.db, "conversations", cid), { updatedAt: Date.now(), title: text.slice(0, 32) });
       if (voiceEnabled) speak(answer);
@@ -895,8 +939,9 @@ A: ${answer.slice(0, 400)}
             {relevantKnowledge.length > 0 && <div className="mb-2 flex flex-wrap items-center gap-1.5 text-[11px] text-neutral-500"><span className="font-medium">参考候補:</span>{relevantKnowledge.map((item) => <span key={item.id} className="rounded-full border border-sky-200 bg-sky-50 px-2 py-0.5 text-sky-700 dark:border-sky-900 dark:bg-sky-950/50 dark:text-sky-300">{item.title}</span>)}</div>}
             <div className="flex items-end gap-2 rounded-[28px] border border-neutral-200 bg-white px-3 py-2.5 shadow-[0_0_15px_rgba(0,0,0,0.05)] transition-shadow focus-within:border-sky-300 focus-within:shadow-[0_0_20px_rgba(14,165,233,0.12)] dark:border-neutral-800 dark:bg-neutral-900">
               <button onClick={toggleListening} className={cn("grid h-9 w-9 shrink-0 place-items-center rounded-full transition", listening ? "animate-pulse bg-red-500 text-white" : "text-neutral-500 hover:bg-sky-50 hover:text-sky-700 dark:hover:bg-neutral-800")} title="音声入力"><Mic className="h-4 w-4" /></button>
-              <textarea ref={textareaRef} value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); sendMessage(); } }} placeholder="メッセージを送信..." rows={1} className="max-h-[200px] min-h-[36px] flex-1 resize-none border-0 bg-transparent px-1 py-2 text-[15px] leading-6 outline-none placeholder:text-neutral-400" />
-              <button onClick={loading ? stopGeneration : () => sendMessage()} disabled={!loading && !input.trim()} className={cn("grid h-9 w-9 shrink-0 place-items-center rounded-full text-white transition active:scale-95 disabled:cursor-not-allowed disabled:bg-neutral-200 disabled:text-neutral-400", loading ? "bg-red-500 hover:bg-red-600" : "bg-sky-500 hover:bg-sky-600")} title={loading ? "生成停止" : "送信"}>{loading ? <Square className="h-4 w-4" /> : <ArrowUp className="h-4 w-4" />}</button>
+              <button onClick={() => setOneShotWebSearch((v) => !v)} className={cn("grid h-9 w-9 shrink-0 place-items-center rounded-full transition", oneShotWebSearch ? "bg-emerald-500 text-white" : "text-neutral-500 hover:bg-emerald-50 hover:text-emerald-700 dark:hover:bg-neutral-800")} title={oneShotWebSearch ? "次の質問はネット検索を有効化（クリックでOFF）" : "次の質問だけネット検索を有効化"}><Globe className="h-4 w-4" /></button>
+              <textarea ref={textareaRef} value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); const force = oneShotWebSearch; setOneShotWebSearch(false); void sendMessage(input, force ? { forceWebSearch: true } : undefined); } }} placeholder="メッセージを送信..." rows={1} className="max-h-[200px] min-h-[36px] flex-1 resize-none border-0 bg-transparent px-1 py-2 text-[15px] leading-6 outline-none placeholder:text-neutral-400" />
+              <button onClick={loading ? stopGeneration : () => { const force = oneShotWebSearch; setOneShotWebSearch(false); void sendMessage(input, force ? { forceWebSearch: true } : undefined); }} disabled={!loading && !input.trim()} className={cn("grid h-9 w-9 shrink-0 place-items-center rounded-full text-white transition active:scale-95 disabled:cursor-not-allowed disabled:bg-neutral-200 disabled:text-neutral-400", loading ? "bg-red-500 hover:bg-red-600" : "bg-sky-500 hover:bg-sky-600")} title={loading ? "生成停止" : "送信"}>{loading ? <Square className="h-4 w-4" /> : <ArrowUp className="h-4 w-4" />}</button>
             </div>
             <p className="mt-2 text-center text-[11px] text-neutral-400">YUK-botは間違えることがあります。重要な情報は確認してください。</p>
           </div>
@@ -937,10 +982,26 @@ function MessageRow({ message, userPhoto, userName, streaming, onPromote, onOpen
       <Avatar role={message.role} userPhoto={userPhoto} userName={userName} />
       <div className="min-w-0 flex-1">
         <p className="text-sm font-semibold">{isUser ? "あなた" : "YUK-bot"}</p>
-        {!isUser && message.citations && message.citations.length > 0 && (
-          <div className="mt-1 mb-2 inline-flex items-center gap-1.5 rounded-full border border-sky-200 bg-sky-50 px-2.5 py-1 text-[11px] font-medium text-sky-700 dark:border-sky-900 dark:bg-sky-950/50 dark:text-sky-300">
-            <BookOpen className="h-3 w-3" />
-            <span>📚 ナレッジから回答</span>
+        {!isUser && (
+          <div className="mt-1 mb-2 flex flex-wrap items-center gap-1.5">
+            {message.citations && message.citations.length > 0 && (
+              <div className="inline-flex items-center gap-1.5 rounded-full border border-sky-200 bg-sky-50 px-2.5 py-1 text-[11px] font-medium text-sky-700 dark:border-sky-900 dark:bg-sky-950/50 dark:text-sky-300">
+                <BookOpen className="h-3 w-3" />
+                <span>📚 ナレッジから回答</span>
+              </div>
+            )}
+            {message.usedWebSearch && (
+              <div className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-medium text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/50 dark:text-emerald-300">
+                <Globe className="h-3 w-3" />
+                <span>🌐 ネット検索を参照</span>
+              </div>
+            )}
+            {message.usedCustomInstructions && (
+              <div className="inline-flex items-center gap-1.5 rounded-full border border-purple-200 bg-purple-50 px-2.5 py-1 text-[11px] font-medium text-purple-700 dark:border-purple-900 dark:bg-purple-950/50 dark:text-purple-300">
+                <UserCog className="h-3 w-3" />
+                <span>👤 プロファイル適用</span>
+              </div>
+            )}
           </div>
         )}
         <div className="mt-1">
@@ -963,6 +1024,23 @@ function MessageRow({ message, userPhoto, userName, streaming, onPromote, onOpen
                 )
               ))}
             </div>
+          </div>
+        )}
+        {!isUser && message.groundingMetadata && message.groundingMetadata.chunks && message.groundingMetadata.chunks.length > 0 && (
+          <div className="mt-3 rounded-xl border border-emerald-200 bg-emerald-50/50 p-3 dark:border-emerald-900 dark:bg-emerald-950/20">
+            <p className="mb-2 inline-flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-300"><Globe className="h-3 w-3" />🌐 参照したWebソース</p>
+            <div className="space-y-1">
+              {message.groundingMetadata.chunks.slice(0, 5).map((c, idx) => (
+                c.uri && (
+                  <a key={`${c.uri}-${idx}`} href={c.uri} target="_blank" rel="noopener noreferrer" className="block rounded-md border border-emerald-200 bg-white px-2.5 py-1.5 text-[11px] text-emerald-800 transition hover:border-emerald-400 hover:bg-emerald-100 dark:border-emerald-900 dark:bg-neutral-900 dark:text-emerald-200 dark:hover:bg-emerald-950/60" title={c.uri}>
+                    🔗 {c.title || new URL(c.uri).hostname}
+                  </a>
+                )
+              ))}
+            </div>
+            {message.groundingMetadata.searchQueries && message.groundingMetadata.searchQueries.length > 0 && (
+              <p className="mt-2 text-[10px] text-emerald-700/70 dark:text-emerald-400/70">検索ワード: {message.groundingMetadata.searchQueries.join(" / ")}</p>
+            )}
           </div>
         )}
         {!isUser && !streaming && message.content.trim() && !message.id.startsWith("local_") && !message.id.startsWith("stream") && (
@@ -1461,6 +1539,40 @@ function SettingsModal({ user, settings, setSettings, knowledgeCount, conversati
             </div>
             <label className="block text-sm font-medium">ボットの目的<textarea value={draft.botPurpose} onChange={(e) => setDraft({ ...draft, botPurpose: e.target.value })} className="mt-2 min-h-24 w-full rounded-lg border border-neutral-300 bg-transparent px-3 py-2 text-sm leading-6 dark:border-neutral-700" /></label>
             <label className="block text-sm font-medium">回答スタイル<textarea value={draft.answerStyle} onChange={(e) => setDraft({ ...draft, answerStyle: e.target.value })} className="mt-2 min-h-20 w-full rounded-lg border border-neutral-300 bg-transparent px-3 py-2 text-sm leading-6 dark:border-neutral-700" /></label>
+
+            <div className="rounded-2xl border border-purple-200 bg-purple-50/50 p-4 dark:border-purple-900 dark:bg-purple-950/20">
+              <p className="inline-flex items-center gap-1.5 text-sm font-semibold text-purple-700 dark:text-purple-300"><UserCog className="h-3.5 w-3.5" />✍️ カスタムインストラクション</p>
+              <p className="mt-1 text-[11px] text-neutral-500">全会話に必ず適用される個人プロファイル。GPT/Claude の Custom Instructions 相当。</p>
+              <label className="mt-3 block text-xs font-medium text-neutral-700 dark:text-neutral-300">About You（あなたについて）
+                <textarea value={draft.customInstructions.aboutYou || ""} onChange={(e) => setDraft({ ...draft, customInstructions: { ...draft.customInstructions, aboutYou: e.target.value } })} placeholder="例: 名前=ユキ / 仕事=AI/Webエンジニア / 趣味=ジョギング、料理 / 家族=妻と子供2人" className="mt-1 min-h-16 w-full rounded-lg border border-neutral-300 bg-white px-3 py-2 text-xs leading-5 dark:border-neutral-700 dark:bg-neutral-900" />
+              </label>
+              <label className="mt-2 block text-xs font-medium text-neutral-700 dark:text-neutral-300">Response Preferences（回答の好み）
+                <textarea value={draft.customInstructions.preferences || ""} onChange={(e) => setDraft({ ...draft, customInstructions: { ...draft.customInstructions, preferences: e.target.value } })} placeholder="例: 日本語・絵文字あり / 表や箇条書き多め / コードはTypeScript優先 / 段階的に説明" className="mt-1 min-h-16 w-full rounded-lg border border-neutral-300 bg-white px-3 py-2 text-xs leading-5 dark:border-neutral-700 dark:bg-neutral-900" />
+              </label>
+              <label className="mt-2 block text-xs font-medium text-neutral-700 dark:text-neutral-300">NG事項
+                <textarea value={draft.customInstructions.ngList || ""} onChange={(e) => setDraft({ ...draft, customInstructions: { ...draft.customInstructions, ngList: e.target.value } })} placeholder="例: 『私はAIです』と言わない / 過度な前置きしない" className="mt-1 min-h-12 w-full rounded-lg border border-neutral-300 bg-white px-3 py-2 text-xs leading-5 dark:border-neutral-700 dark:bg-neutral-900" />
+              </label>
+            </div>
+
+            <div className="rounded-2xl border border-emerald-200 bg-emerald-50/50 p-4 dark:border-emerald-900 dark:bg-emerald-950/20">
+              <p className="inline-flex items-center gap-1.5 text-sm font-semibold text-emerald-700 dark:text-emerald-300"><Globe className="h-3.5 w-3.5" />🌐 ネット検索 (Grounding)</p>
+              <p className="mt-1 text-[11px] text-neutral-500">Google検索で最新情報を取得。回答にソースURL付き引用が自動表示されます。</p>
+              <div className="mt-3 grid gap-2 sm:grid-cols-3">
+                {(["auto", "always", "never"] as const).map((mode) => {
+                  const labels = { auto: "🤖 自動判定", always: "✅ 常にON", never: "🚫 OFF" };
+                  const descs = { auto: "「今日/最新/天気」等を検出して自動有効", always: "毎回ネット検索を使用", never: "ネット検索しない" };
+                  const active = draft.webSearchPreference === mode;
+                  return (
+                    <button key={mode} type="button" onClick={() => setDraft({ ...draft, webSearchPreference: mode })} className={cn("rounded-xl border p-3 text-left text-xs transition", active ? "border-emerald-400 bg-emerald-100 dark:border-emerald-600 dark:bg-emerald-900/40" : "border-neutral-200 bg-white hover:border-emerald-200 hover:bg-emerald-50/50 dark:border-neutral-800 dark:bg-neutral-900")}>
+                      <p className="font-semibold">{labels[mode]}</p>
+                      <p className="mt-1 text-[10px] leading-4 text-neutral-500 dark:text-neutral-400">{descs[mode]}</p>
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="mt-2 text-[10px] text-neutral-400">💡 入力欄の 🌐 ボタンで「次の質問だけON」も可能</p>
+            </div>
+
             <div className="grid gap-3 sm:grid-cols-3">
               <label className="text-sm font-medium">RAG件数<input type="number" min={1} max={10} value={draft.retrievalLimit} onChange={(e) => setDraft({ ...draft, retrievalLimit: Number(e.target.value) })} className="mt-2 w-full rounded-lg border border-neutral-300 bg-transparent px-3 py-2 dark:border-neutral-700" /></label>
               <label className="text-sm font-medium">チャンクサイズ<input type="number" min={1000} max={20000} step={500} value={draft.chunkSize} onChange={(e) => setDraft({ ...draft, chunkSize: Number(e.target.value) })} className="mt-2 w-full rounded-lg border border-neutral-300 bg-transparent px-3 py-2 dark:border-neutral-700" /></label>

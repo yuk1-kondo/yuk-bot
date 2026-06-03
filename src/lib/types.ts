@@ -9,6 +9,9 @@ export type ChatMessage = {
   ragasScore?: RagasScore;
   feedbackId?: string;
   followUps?: string[];
+  groundingMetadata?: GroundingMetadata;
+  usedWebSearch?: boolean;
+  usedCustomInstructions?: boolean;
   createdAt: number;
 };
 
@@ -84,7 +87,10 @@ export type UserActionType =
   | "knowledge_delete"
   | "knowledge_create"
   | "ai_chunk_run"
-  | "dedupe_delete";
+  | "dedupe_delete"
+  | "web_search_used"
+  | "custom_instructions_applied"
+  | "route_decision";
 
 export type UserActionDoc = {
   id: string;
@@ -95,4 +101,23 @@ export type UserActionDoc = {
   messageId?: string;
   knowledgeId?: string;
   createdAt: number;
+};
+
+
+export type CustomInstructions = {
+  aboutYou?: string;       // 自分について（名前/職業/趣味/家族 等）
+  preferences?: string;    // 回答の好み（口調/絵文字/長さ/形式 等）
+  ngList?: string;         // やってほしくないこと
+};
+
+export type WebSearchPreference = "auto" | "always" | "never";
+
+export type GroundingChunk = {
+  uri?: string;
+  title?: string;
+};
+
+export type GroundingMetadata = {
+  searchQueries?: string[];
+  chunks?: GroundingChunk[];
 };
