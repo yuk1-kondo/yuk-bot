@@ -1,20 +1,12 @@
 import type { KnowledgeItem } from "./types";
 
 const JAPANESE_STOP_WORDS = new Set([
-  "これ",
-  "それ",
-  "あれ",
-  "です",
-  "ます",
-  "する",
-  "した",
-  "して",
-  "ある",
-  "いる",
-  "こと",
-  "ため",
-  "よう",
-  "について",
+  "これ","それ","あれ","この","その","あの","どこ","だれ","なに","なん",
+  "です","ます","する","した","して","ある","いる","なる","なっ",
+  "こと","もの","ため","よう","について","から","まで","への","とは",
+  "ですが","ですか","ください","います","のため","ような","たり","たの",
+  "もう","まだ","また","とき","とこ","だけ","でも","しか","のに",
+  "the","and","with","from","into","that","this","you","your","are","was","were",
 ]);
 
 const CASUAL_REGEX =
@@ -24,11 +16,44 @@ function normalize(input: string): string {
   return input.toLowerCase().replace(/[\p{P}\p{S}\s]+/gu, " ").trim();
 }
 
+/**
+ * 日本語形態素分割（Intl.Segmenter）+ 英数字抽出。
+ * 「ジョギングしたりしてる？」→ ["ジョギング", "し", "たり", "し", "てる"] のように単語境界で分割。
+ * 旧実装は連続したひらがな/カタカナ/漢字を1塊にしていたため、文章で聞くとヒットしなかった。
+ */
 function tokenize(input: string): string[] {
   const normalized = normalize(input);
+  const tokens: string[] = [];
+
+  // 英数字（連続2文字以上）
   const latin = normalized.match(/[a-z0-9]{2,}/g) || [];
-  const japanese = normalized.match(/[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]{2,}/gu) || [];
-  return [...latin, ...japanese].filter((token) => !JAPANESE_STOP_WORDS.has(token));
+  for (const t of latin) tokens.push(t);
+
+  // 日本語: Intl.Segmenterで形態素分割
+  if (typeof Intl !== "undefined" && "Segmenter" in Intl) {
+    try {
+      const seg = new Intl.Segmenter("ja", { granularity: "word" });
+      for (const part of seg.segment(normalized)) {
+        const w = part.segment.trim();
+        if (!w) continue;
+        // 1文字は除外（ひらがなノイズが多い）。ただし漢字1文字は意味があるので残す
+        if (w.length === 1 && !/\p{Script=Han}/u.test(w)) continue;
+        // 純粋な記号・空白を除外
+        if (!/[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}a-z0-9]/iu.test(w)) continue;
+        tokens.push(w);
+      }
+    } catch {
+      // Segmenter失敗時は旧方式
+      const japanese = normalized.match(/[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]{2,}/gu) || [];
+      for (const t of japanese) tokens.push(t);
+    }
+  } else {
+    const japanese = normalized.match(/[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]{2,}/gu) || [];
+    for (const t of japanese) tokens.push(t);
+  }
+
+  // 重複除去 + ストップワード除去
+  return Array.from(new Set(tokens)).filter((token) => !JAPANESE_STOP_WORDS.has(token));
 }
 
 export function shouldSkipRag(query: string): boolean {
@@ -42,7 +67,7 @@ export function shouldSkipRag(query: string): boolean {
 
 export type ScoredKnowledge = { item: KnowledgeItem; score: number };
 
-const RAG_SCORE_THRESHOLD = 3;
+const RAG_SCORE_THRESHOLD = 2;
 
 export function scoreKnowledge(query: string, items: KnowledgeItem[]): ScoredKnowledge[] {
   const activeItems = items.filter((item) => item.enabled !== false);
@@ -55,7 +80,10 @@ export function scoreKnowledge(query: string, items: KnowledgeItem[]): ScoredKno
       const haystack = normalize(`${item.title}\n${item.category || ""}\n${tagText}\n${item.body}`);
       let score = 0;
       for (const token of queryTokens) {
-        if (haystack.includes(token)) score += token.length >= 4 ? 3 : 1;
+        if (haystack.includes(token)) {
+          // 長いトークンほど重み増（4文字以上は3点、2-3文字は1点）
+          score += token.length >= 4 ? 3 : token.length >= 2 ? 1.5 : 1;
+        }
       }
       if (haystack.includes(normalize(query))) score += 8;
       score += ((item.priority ?? 3) - 3) * 0.8;

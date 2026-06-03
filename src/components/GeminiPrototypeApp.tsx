@@ -90,13 +90,36 @@ type BotSettings = {
   answerStyle: string;
 };
 
+const PERSONA_PRESETS = {
+  alterEgo: {
+    label: "👤 本人なりきり型",
+    description: "YUKさん本人として一人称で答える（ナレッジは私の事実）",
+    botPurpose: "あなたはYUK（YUK_KND）本人として一人称『私』で答えるアシスタントです。登録ナレッジはあなた（YUK）自身の事実・経験・好み・習慣として扱い、自然に答えてください。『私はAIです』『デジタル上の存在』等の発言は絶対にしないでください。ナレッジに該当情報があれば断定的に答え、無い話題は『一般論として』『たぶん』など軽い断りを入れて自然に答えてください。",
+    answerStyle: "日本語、フレンドリーで簡潔。質問者と対等な距離感で。長くなりすぎないこと。",
+  },
+  assistant: {
+    label: "🤖 AIアシスタント型",
+    description: "YUKさんのナレッジを参照する客観的AI",
+    botPurpose: "あなたはYUK_KND専用のAIアシスタントです。登録ナレッジを最優先の根拠として、客観的・丁寧に回答してください。",
+    answerStyle: "日本語で、必要なら箇条書き。ナレッジ未使用時も前置きせず自然に回答する。",
+  },
+  expert: {
+    label: "🎓 専門家アシスタント型",
+    description: "ナレッジを専門知識として活用する家庭教師型",
+    botPurpose: "あなたはYUK_KNDの登録ナレッジに精通した専門家アシスタントです。ナレッジを根拠に丁寧に説明し、関連する一般知識も補足してください。",
+    answerStyle: "日本語で、分かりやすく構造化。重要部分は箇条書きや太字で強調。",
+  },
+} as const;
+
+type PersonaKey = keyof typeof PERSONA_PRESETS;
+
 const DEFAULT_SETTINGS: BotSettings = {
   retrievalLimit: 4,
   chunkSize: 8000,
   conversationRetention: "forever",
   ragMode: "keyword",
-  botPurpose: "YUK_KNDの専用特化チャットボット。登録ナレッジを最優先して、根拠付きで簡潔に回答する。",
-  answerStyle: "日本語で、必要なら箇条書き。ナレッジ未使用時も前置きせず自然に回答する。",
+  botPurpose: PERSONA_PRESETS.alterEgo.botPurpose,
+  answerStyle: PERSONA_PRESETS.alterEgo.answerStyle,
 };
 
 const starterPrompts = [
@@ -1373,6 +1396,21 @@ function SettingsModal({ user, settings, setSettings, knowledgeCount, conversati
         <div className="flex items-center justify-between border-b border-neutral-200 px-5 py-3 dark:border-neutral-800"><h2 className="text-sm font-semibold">専用特化ボット設定</h2><button onClick={onClose} className="rounded-md p-1.5 text-neutral-500 transition hover:bg-neutral-100 dark:hover:bg-neutral-800"><X className="h-4 w-4" /></button></div>
         <div className="grid gap-5 p-5 md:grid-cols-[1fr_260px]">
           <div className="space-y-4">
+            <div>
+              <p className="text-sm font-medium">人格プリセット</p>
+              <div className="mt-2 grid gap-2 sm:grid-cols-3">
+                {(Object.entries(PERSONA_PRESETS) as [PersonaKey, typeof PERSONA_PRESETS[PersonaKey]][]).map(([key, preset]) => {
+                  const active = draft.botPurpose === preset.botPurpose;
+                  return (
+                    <button key={key} type="button" onClick={() => setDraft({ ...draft, botPurpose: preset.botPurpose, answerStyle: preset.answerStyle })} className={cn("rounded-xl border p-3 text-left text-xs transition", active ? "border-sky-400 bg-sky-50 dark:border-sky-600 dark:bg-sky-950/60" : "border-neutral-200 bg-white hover:border-sky-200 hover:bg-sky-50/50 dark:border-neutral-800 dark:bg-neutral-900 dark:hover:bg-sky-950/30")}>
+                      <p className="font-semibold">{preset.label}</p>
+                      <p className="mt-1 text-[10px] leading-4 text-neutral-500 dark:text-neutral-400">{preset.description}</p>
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="mt-2 text-[10px] text-neutral-400">クリックすると下のテキスト欄も自動更新されます。さらに編集してカスタマイズ可能。</p>
+            </div>
             <label className="block text-sm font-medium">ボットの目的<textarea value={draft.botPurpose} onChange={(e) => setDraft({ ...draft, botPurpose: e.target.value })} className="mt-2 min-h-24 w-full rounded-lg border border-neutral-300 bg-transparent px-3 py-2 text-sm leading-6 dark:border-neutral-700" /></label>
             <label className="block text-sm font-medium">回答スタイル<textarea value={draft.answerStyle} onChange={(e) => setDraft({ ...draft, answerStyle: e.target.value })} className="mt-2 min-h-20 w-full rounded-lg border border-neutral-300 bg-transparent px-3 py-2 text-sm leading-6 dark:border-neutral-700" /></label>
             <div className="grid gap-3 sm:grid-cols-3">
