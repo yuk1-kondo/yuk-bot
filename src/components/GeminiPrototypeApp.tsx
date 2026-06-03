@@ -26,7 +26,9 @@ import {
   BookOpen,
   Check,
   ClipboardList,
+  Copy,
   Edit3,
+  RotateCw,
   Sparkles,
   FileUp,
   Gauge,
@@ -290,13 +292,15 @@ export default function GeminiPrototypeApp() {
     return ref.id;
   }
 
-  async function sendMessage(messageText = input) {
+  async function sendMessage(messageText = input, options?: { skipSaveUser?: boolean; existingConversationId?: string }) {
     const text = messageText.trim();
     if (!text || loading || !user || !services) return;
     if (!allowed) {
       toast.error("このメールアドレスは許可リストに入っていません");
       return;
     }
+    const skipSaveUser = options?.skipSaveUser === true;
+    const forcedCid = options?.existingConversationId;
 
     setLoading(true);
     setInput("");
@@ -321,9 +325,11 @@ export default function GeminiPrototypeApp() {
     let citationIds: string[] = [];
 
     try {
-      cid = await ensureConversation(text);
-      const now = Date.now();
-      await addDoc(collection(services.db, "conversations", cid, "messages"), { role: "user", content: text, createdAt: now });
+      cid = forcedCid || (await ensureConversation(text));
+      if (!skipSaveUser) {
+        const now = Date.now();
+        await addDoc(collection(services.db, "conversations", cid, "messages"), { role: "user", content: text, createdAt: now });
+      }
 
       const contexts = pickRelevantKnowledge(text, knowledge, botSettings.retrievalLimit);
       await Promise.allSettled(
@@ -362,6 +368,30 @@ export default function GeminiPrototypeApp() {
       await addDoc(collection(services.db, "conversations", cid, "messages"), assistantPayload);
       await updateDoc(doc(services.db, "conversations", cid), { updatedAt: Date.now(), title: text.slice(0, 32) });
       if (voiceEnabled) speak(answer);
+      // 🪄 会話の初回応答完了時、Geminiでタイトルを自動生成（バックグラウンド・非同期）
+      const convDocRef = doc(services.db, "conversations", cid);
+      void (async () => {
+        try {
+          const convSnap = await getDoc(convDocRef);
+          const data = convSnap.data();
+          if (!data) return;
+          if (data.autoTitled === true) return;
+          const titlePrompt = `次のQ&Aから、日本語で12文字以内・体言止め・装飾記号や絵文字なしの簡潔なタイトルを1行だけ返してください。説明や前置きは不要。
+
+Q: ${text.slice(0, 200)}
+A: ${answer.slice(0, 400)}
+
+タイトル:`;
+          const tRes = await services.geminiModel.generateContent(titlePrompt);
+          const raw = tRes.response.text().trim().replace(/^["「『]/, "").replace(/["」』]$/, "").split(/\n/)[0];
+          const cleaned = raw.replace(/[#*_\`>\[\]]/g, "").slice(0, 24).trim();
+          if (cleaned.length >= 2) {
+            await updateDoc(convDocRef, { title: cleaned, autoTitled: true, updatedAt: Date.now() });
+          }
+        } catch (error) {
+          console.warn("auto title failed", error);
+        }
+      })();
     } catch (error) {
       const isAbort =
         (error instanceof DOMException && error.name === "AbortError") ||
@@ -501,6 +531,30 @@ export default function GeminiPrototypeApp() {
     });
     toast.success("改善キューからナレッジに昇格しました");
     return true;
+  }
+
+  async function regenerateLastAnswer() {
+    if (loading || !services || !conversationId) return;
+    let lastUserMessage: ChatMessage | null = null;
+    let lastAssistantMessage: ChatMessage | null = null;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (!lastAssistantMessage && m.role === "assistant") lastAssistantMessage = m;
+      if (m.role === "user") { lastUserMessage = m; break; }
+    }
+    if (!lastUserMessage) {
+      toast.error("再生成する質問が見つかりません");
+      return;
+    }
+    if (lastAssistantMessage && lastAssistantMessage.id && !lastAssistantMessage.id.startsWith("local_") && !lastAssistantMessage.id.startsWith("stream")) {
+      try {
+        await deleteDoc(doc(services.db, "conversations", conversationId, "messages", lastAssistantMessage.id));
+      } catch (error) {
+        console.warn("regenerate: delete prev assistant failed", error);
+      }
+    }
+    toast("🔄 再生成中...");
+    await sendMessage(lastUserMessage.content, { skipSaveUser: true, existingConversationId: conversationId });
   }
 
   function stopGeneration() {
@@ -723,7 +777,30 @@ export default function GeminiPrototypeApp() {
             </div>
           ) : (
             <div className="mx-auto w-full max-w-3xl px-4 pb-10 pt-6 sm:px-6">
-              {displayMessages.map((message) => <MessageRow key={message.id} message={message} userPhoto={user.photoURL} userName={user.displayName || user.email || "U"} streaming={message.id === streamingMessage?.id && loading} onPromote={promoteAnswerToKnowledge} onOpenKnowledge={(id) => { setHighlightedKnowledgeId(id); setShowKnowledge(true); }} feedback={feedbackByMessageId[message.id]} onFeedback={setFeedback} />)}
+{(() => {
+                let lastAssistantId: string | null = null;
+                for (let i = displayMessages.length - 1; i >= 0; i--) {
+                  if (displayMessages[i].role === "assistant" && !(streamingMessage && displayMessages[i].id === streamingMessage.id)) {
+                    lastAssistantId = displayMessages[i].id;
+                    break;
+                  }
+                }
+                return displayMessages.map((message) => (
+                  <MessageRow
+                    key={message.id}
+                    message={message}
+                    userPhoto={user.photoURL}
+                    userName={user.displayName || user.email || "U"}
+                    streaming={message.id === streamingMessage?.id && loading}
+                    onPromote={promoteAnswerToKnowledge}
+                    onOpenKnowledge={(id) => { setHighlightedKnowledgeId(id); setShowKnowledge(true); }}
+                    feedback={feedbackByMessageId[message.id]}
+                    onFeedback={setFeedback}
+                    onRegenerate={regenerateLastAnswer}
+                    isLastAssistant={message.id === lastAssistantId}
+                  />
+                ));
+              })()}
               <div ref={messagesEndRef} />
             </div>
           )}
@@ -749,15 +826,26 @@ export default function GeminiPrototypeApp() {
   );
 }
 
-function MessageRow({ message, userPhoto, userName, streaming, onPromote, onOpenKnowledge, feedback, onFeedback }: { message: ChatMessage; userPhoto: string | null | undefined; userName: string; streaming?: boolean; onPromote: (message: ChatMessage) => void; onOpenKnowledge: (id: string) => void; feedback?: FeedbackDoc; onFeedback: (message: ChatMessage, rating: FeedbackRating, comment?: string) => Promise<void> }) {
+function MessageRow({ message, userPhoto, userName, streaming, onPromote, onOpenKnowledge, feedback, onFeedback, onRegenerate, isLastAssistant }: { message: ChatMessage; userPhoto: string | null | undefined; userName: string; streaming?: boolean; onPromote: (message: ChatMessage) => void; onOpenKnowledge: (id: string) => void; feedback?: FeedbackDoc; onFeedback: (message: ChatMessage, rating: FeedbackRating, comment?: string) => Promise<void>; onRegenerate?: () => void; isLastAssistant?: boolean }) {
   const isUser = message.role === "user";
   const citationLinks = (message.citations || []).map((title, index) => ({ title, id: message.citationIds?.[index] }));
   const ragasSummary = summarizeScore(message.ragasScore);
   const ragasAvg = averageScore(message.ragasScore);
+  const [copied, setCopied] = useState(false);
   function handleDown() {
     const comment = window.prompt("何が惜しかった？（任意・改善キューに保存します）", feedback?.comment || "");
     if (comment === null) return;
     void onFeedback(message, "down", comment);
+  }
+  async function handleCopy() {
+    try {
+      await navigator.clipboard.writeText(message.content);
+      setCopied(true);
+      toast.success("📋 コピーしました");
+      setTimeout(() => setCopied(false), 1500);
+    } catch {
+      toast.error("コピーに失敗しました");
+    }
   }
   return (
     <div className="flex gap-4 border-b border-neutral-100 py-6 last:border-b-0 dark:border-neutral-900">
@@ -820,6 +908,22 @@ function MessageRow({ message, userPhoto, userName, streaming, onPromote, onOpen
             >
               💎 ナレッジに昇格
             </button>
+            <button
+              onClick={handleCopy}
+              className="inline-flex items-center gap-1 rounded-full border border-neutral-200 bg-white px-2.5 py-1 text-[11px] font-medium text-neutral-500 transition hover:border-sky-300 hover:bg-sky-50 hover:text-sky-700 dark:border-neutral-800 dark:bg-neutral-900 dark:text-neutral-400 dark:hover:bg-sky-950/40"
+              title="回答をコピー"
+            >
+              {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}{copied ? "コピー済" : "コピー"}
+            </button>
+            {isLastAssistant && onRegenerate && (
+              <button
+                onClick={onRegenerate}
+                className="inline-flex items-center gap-1 rounded-full border border-neutral-200 bg-white px-2.5 py-1 text-[11px] font-medium text-neutral-500 transition hover:border-sky-300 hover:bg-sky-50 hover:text-sky-700 dark:border-neutral-800 dark:bg-neutral-900 dark:text-neutral-400 dark:hover:bg-sky-950/40"
+                title="もう一度生成"
+              >
+                <RotateCw className="h-3 w-3" />再生成
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -867,6 +971,7 @@ function KnowledgeModal({ user, knowledge, botSettings, highlightedKnowledgeId, 
   const [extracting, setExtracting] = useState(false);
   const [aiChunking, setAiChunking] = useState(false);
   const [aiDrafts, setAiDrafts] = useState<AiChunkDraft[] | null>(null);
+  const [autoAiChunk, setAutoAiChunk] = useState(true);
   const highlightedItem = useMemo(() => knowledge.find((item) => item.id === highlightedKnowledgeId) || null, [knowledge, highlightedKnowledgeId]);
 
   const categories = useMemo(() => {
@@ -938,12 +1043,27 @@ function KnowledgeModal({ user, knowledge, botSettings, highlightedKnowledgeId, 
   async function importFile(file: File) {
     setExtracting(true);
     try {
+      let text = "";
+      let defaultTitle = "";
       if (file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf")) {
-        const text = await extractPdfText(file);
-        await saveCustom(file.name.replace(/\.pdf$/i, ""), text, file.name);
+        text = await extractPdfText(file);
+        defaultTitle = file.name.replace(/\.pdf$/i, "");
       } else {
-        const text = await file.text();
-        setTitle(file.name.replace(/\.(txt|md|markdown)$/i, ""));
+        text = await file.text();
+        defaultTitle = file.name.replace(/\.(txt|md|markdown)$/i, "");
+      }
+      if (autoAiChunk && text.length >= 50) {
+        setTitle(defaultTitle);
+        setBody(text.slice(0, 50000));
+        toast.success("✨ AIに自動分割を任せます...");
+        setExtracting(false);
+        await runAiChunkingWithText(text);
+        return;
+      }
+      if (file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf")) {
+        await saveCustom(defaultTitle, text, file.name);
+      } else {
+        setTitle(defaultTitle);
         setBody(text.slice(0, 50000));
         toast.success("ファイル内容を読み込みました。確認して登録してください。");
       }
@@ -952,6 +1072,26 @@ function KnowledgeModal({ user, knowledge, botSettings, highlightedKnowledgeId, 
       toast.error("ファイル読み込みに失敗しました");
     } finally {
       setExtracting(false);
+    }
+  }
+
+  async function runAiChunkingWithText(rawText: string) {
+    setAiChunking(true);
+    try {
+      const existingCategories = Array.from(new Set(knowledge.map((k) => k.category || "未分類"))).filter((c) => c !== "all").slice(0, 30);
+      const drafts = await generateAiChunks(rawText, existingCategories);
+      if (drafts.length === 0) {
+        toast.error("AIがチャンクを生成できませんでした");
+        return;
+      }
+      setAiDrafts(drafts);
+      toast.success(`✨ AIが${drafts.length}件のチャンクを生成しました`);
+    } catch (error) {
+      console.error("auto AI chunking failed", error);
+      const msg = error instanceof Error ? error.message : String(error);
+      toast.error(`AIチャンク化に失敗: ${msg.slice(0, 100)}`);
+    } finally {
+      setAiChunking(false);
     }
   }
 
@@ -1079,7 +1219,10 @@ function KnowledgeModal({ user, knowledge, botSettings, highlightedKnowledgeId, 
               <label className="flex items-center gap-2 text-xs font-medium text-neutral-600 dark:text-neutral-400"><input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} className="accent-sky-500" /> RAGで有効にする</label>
             </div>
             <div className="flex items-center justify-between gap-3">
-              <label className="inline-flex cursor-pointer items-center gap-2 rounded-full border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-medium text-sky-700 transition hover:bg-sky-100 dark:border-sky-900 dark:bg-sky-950/50 dark:text-sky-300"><FileUp className="h-3.5 w-3.5" />PDF / txt / md<input type="file" accept=".pdf,.txt,.md,.markdown,application/pdf,text/plain,text/markdown" className="hidden" onChange={(event) => { const file = event.target.files?.[0]; if (file) void importFile(file); event.currentTarget.value = ""; }} /></label>
+              <div className="flex items-center gap-2">
+                <label className="inline-flex cursor-pointer items-center gap-2 rounded-full border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-medium text-sky-700 transition hover:bg-sky-100 dark:border-sky-900 dark:bg-sky-950/50 dark:text-sky-300"><FileUp className="h-3.5 w-3.5" />PDF / txt / md<input type="file" accept=".pdf,.txt,.md,.markdown,application/pdf,text/plain,text/markdown" className="hidden" onChange={(event) => { const file = event.target.files?.[0]; if (file) void importFile(file); event.currentTarget.value = ""; }} /></label>
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-neutral-200 bg-white px-2.5 py-1.5 text-[11px] font-medium text-neutral-600 transition hover:bg-neutral-50 dark:border-neutral-800 dark:bg-neutral-900 dark:text-neutral-300" title="アップロード時に自動でAI意味分割"><input type="checkbox" checked={autoAiChunk} onChange={(e) => setAutoAiChunk(e.target.checked)} className="accent-sky-500" />✨自動分割</label>
+              </div>
               <div className="flex items-center gap-2">
                 <button onClick={runAiChunking} disabled={aiChunking || saving || extracting} className="inline-flex items-center gap-1.5 rounded-full border border-sky-300 bg-gradient-to-r from-sky-50 to-cyan-50 px-4 py-1.5 text-xs font-semibold text-sky-700 transition hover:from-sky-100 hover:to-cyan-100 disabled:opacity-50 dark:border-sky-700 dark:from-sky-950/60 dark:to-cyan-950/60 dark:text-sky-200">{aiChunking ? <Loader2 className="h-3 w-3 animate-spin" /> : <Sparkles className="h-3 w-3" />}✨ AIにお任せ</button>
                 <button onClick={() => saveCustom()} disabled={saving || extracting || aiChunking} className="inline-flex items-center gap-1.5 rounded-full bg-sky-500 px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-sky-600 disabled:opacity-50">{(saving || extracting) && <Loader2 className="h-3 w-3 animate-spin" />}登録する</button>
