@@ -39,6 +39,14 @@ export type KnowledgeItem = {
     createdAt?: number;
   };
   botId?: string;
+  sourceMetadata?: {
+    sourceKey?: string;
+    source?: string;
+    path?: string;
+    url?: string;
+    fileMtime?: number;
+    ingestedAt?: number;
+  };
 };
 
 export type ConversationDoc = {
@@ -90,7 +98,8 @@ export type UserActionType =
   | "dedupe_delete"
   | "web_search_used"
   | "custom_instructions_applied"
-  | "route_decision";
+  | "route_decision"
+  | "auto_ingest";
 
 export type UserActionDoc = {
   id: string;

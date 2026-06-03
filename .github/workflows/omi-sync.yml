@@ -1,0 +1,59 @@
+name: Omi → YUK-bot ナレッジ自動同期
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'DRY RUN (Firestoreに書き込まない)'
+        type: boolean
+        default: false
+  schedule:
+    # 毎日 JST 04:00 (UTC 19:00)
+    - cron: '0 19 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: omi-sync
+  cancel-in-progress: false
+
+jobs:
+  ingest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout YUK-bot (script)
+        uses: actions/checkout@v4
+
+      - name: Checkout Omi repo (source data)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.OMI_REPO }}        # 例: "yuk1-kondo/omi-data" (private可)
+          token: ${{ secrets.OMI_REPO_TOKEN }}        # private repoならPAT、publicなら省略可
+          path: omi-source
+          ref: ${{ secrets.OMI_REPO_REF || 'main' }}
+          fetch-depth: 1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install deps
+        working-directory: scripts/omi-ingest
+        run: npm install --no-audit --no-fund
+
+      - name: Run ingest
+        working-directory: scripts/omi-ingest
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          OWNER_EMAIL: ${{ secrets.YUK_BOT_OWNER_EMAIL }}
+          OWNER_UID:   ${{ secrets.YUK_BOT_OWNER_UID }}
+          OMI_REPO_DIR: ${{ github.workspace }}/omi-source
+          OMI_INCLUDE_EXTS: ${{ vars.OMI_INCLUDE_EXTS || '.md,.txt,.json' }}
+          OMI_INCLUDE_DIRS: ${{ vars.OMI_INCLUDE_DIRS || '' }}
+          OMI_SOURCE_LABEL: 'omi'
+          OMI_MAX_BODY: '8000'
+          OMI_MAX_FILES: '500'
+          DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+        run: node index.mjs
