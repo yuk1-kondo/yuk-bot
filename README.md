@@ -164,5 +164,4 @@ yuk-bot/
 
 ## 📜 ライセンス
 
-Private. 著者: owner@example.com
-
+Private. 著者への連絡は GitHub Issues / Discussions からお願いします。

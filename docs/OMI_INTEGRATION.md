@@ -26,7 +26,7 @@ Firestore `knowledge/` に直接書き込みます。**Cloud Functions / Cloud R
 ### 2. あなたの Owner UID を控える
 
 1. https://console.firebase.google.com/project/yuk-bot-76ccf/authentication/users
-2. `owner@example.com` の行の **User UID** をコピー
+2. オーナーとして登録したメールアドレスの行の **User UID** をコピー
 
 ### 3. GitHub Secrets を登録
 
@@ -35,7 +35,7 @@ Firestore `knowledge/` に直接書き込みます。**Cloud Functions / Cloud R
 | Secret 名 | 値 |
 |---|---|
 | `FIREBASE_SERVICE_ACCOUNT` | 手順1のJSON全文 |
-| `YUK_BOT_OWNER_EMAIL` | `owner@example.com` |
+| `YUK_BOT_OWNER_EMAIL` | `owner@example.com` （オーナーのメールアドレスに置き換え） |
 | `YUK_BOT_OWNER_UID` | 手順2のUID |
 | `OMI_REPO` | Omiデータのリポジトリ `owner/repo` 形式（例 `yuk1-kondo/omi-data`） |
 | `OMI_REPO_TOKEN` | Private repoならPAT（`repo` scope）。Publicなら `${{ github.token }}` を入れるか、ymlを編集してこのstepを無視 |

@@ -6,7 +6,8 @@ service cloud.firestore {
     }
 
     function isAllowedUser() {
-      // TODO: Firebaseデプロイ前に、下のメールアドレスを利用者3人分に置き換えてください。
+      // NOTE: デプロイ前に、許可したい利用者のメールアドレスへ置き換えてください。
+      //       OSS公開用のプレースホルダーです。実運用では各自の値に書き換えてください。
       return signedIn() &&
         request.auth.token.email_verified == true &&
         request.auth.token.email in [

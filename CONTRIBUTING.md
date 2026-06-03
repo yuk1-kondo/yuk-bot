@@ -154,4 +154,4 @@ YUK-botは👍/👎評価とRagasスコアを自動蓄積しています。
 
 ## 🎯 質問・相談
 
-Issues に起票するか、owner@example.com まで連絡。
+Issues または GitHub Discussions で連絡してください。
