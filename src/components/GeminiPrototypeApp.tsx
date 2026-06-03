@@ -28,6 +28,8 @@ import {
   ClipboardList,
   Copy,
   Edit3,
+  Lightbulb,
+  Layers,
   RotateCw,
   Sparkles,
   FileUp,
@@ -55,6 +57,8 @@ import { isEmailAllowed } from "@/lib/auth";
 import { buildRagPrompt, pickRelevantKnowledge } from "@/lib/rag";
 import { computeLightweightRagas, summarizeScore, averageScore } from "@/lib/ragas";
 import { generateAiChunks, type AiChunkDraft } from "@/lib/ai-chunker";
+import { findSimilarKnowledge, detectDuplicateClusters } from "@/lib/dedupe";
+import { buildSuggestions } from "@/lib/suggest";
 import type { ChatMessage, ConversationDoc, FeedbackDoc, FeedbackRating, FeedbackStatus, KnowledgeItem } from "@/lib/types";
 import { cn, uid } from "@/lib/utils";
 
@@ -771,9 +775,29 @@ A: ${answer.slice(0, 400)}
               <YKLogo size="lg" />
               <h2 className="mt-6 text-2xl font-semibold tracking-tight">YUK-botに質問する</h2>
               <p className="mt-2 text-sm text-neutral-500 dark:text-neutral-400">ナレッジ・会話履歴・設定を育てる専用特化チャットボットです。</p>
-              <div className="mt-8 grid w-full max-w-2xl gap-2 sm:grid-cols-3">
-                {starterPrompts.map((prompt) => <button key={prompt} onClick={() => sendMessage(prompt)} className="rounded-2xl border border-neutral-200 bg-white px-4 py-3.5 text-left text-sm text-neutral-700 transition hover:border-sky-300 hover:bg-sky-50 hover:text-sky-800 hover:shadow-sm dark:border-neutral-800 dark:bg-neutral-900 dark:text-neutral-200 dark:hover:bg-sky-950/40">{prompt}</button>)}
-              </div>
+              {(() => {
+                const suggestions = buildSuggestions(knowledge, 6);
+                if (suggestions.length === 0) {
+                  return (
+                    <div className="mt-8 grid w-full max-w-2xl gap-2 sm:grid-cols-3">
+                      {starterPrompts.map((prompt) => <button key={prompt} onClick={() => sendMessage(prompt)} className="rounded-2xl border border-neutral-200 bg-white px-4 py-3.5 text-left text-sm text-neutral-700 transition hover:border-sky-300 hover:bg-sky-50 hover:text-sky-800 hover:shadow-sm dark:border-neutral-800 dark:bg-neutral-900 dark:text-neutral-200 dark:hover:bg-sky-950/40">{prompt}</button>)}
+                    </div>
+                  );
+                }
+                return (
+                  <div className="mt-8 w-full max-w-2xl">
+                    <p className="mb-3 inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-sky-600 dark:text-sky-400"><Lightbulb className="h-3 w-3" />ナレッジから質問サジェスト</p>
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      {suggestions.map((sug, idx) => (
+                        <button key={`${sug.question}-${idx}`} onClick={() => sendMessage(sug.question)} className="rounded-2xl border border-neutral-200 bg-white px-4 py-3 text-left text-sm transition hover:border-sky-300 hover:bg-sky-50 hover:shadow-sm dark:border-neutral-800 dark:bg-neutral-900 dark:hover:bg-sky-950/40">
+                          <p className="text-neutral-800 dark:text-neutral-100">{sug.question}</p>
+                          <p className="mt-1 text-[10px] text-neutral-400">📚 {sug.sourceCategory} / {sug.sourceTitle.slice(0, 30)}</p>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
           ) : (
             <div className="mx-auto w-full max-w-3xl px-4 pb-10 pt-6 sm:px-6">
@@ -821,7 +845,7 @@ A: ${answer.slice(0, 400)}
 
       {showKnowledge && user && <KnowledgeModal user={user} knowledge={knowledge} botSettings={botSettings} highlightedKnowledgeId={highlightedKnowledgeId} onClose={() => setShowKnowledge(false)} />}
       {showSettings && user && <SettingsModal user={user} settings={botSettings} setSettings={setBotSettings} knowledgeCount={knowledge.length} conversationCount={conversations.length} onClose={() => setShowSettings(false)} />}
-      {showImproveQueue && user && <ImproveQueueModal feedbackList={Object.values(feedbackByMessageId).sort((a, b) => b.createdAt - a.createdAt)} onClose={() => setShowImproveQueue(false)} onUpdateStatus={updateFeedbackStatus} onPromoteFeedback={async (fb) => { const ok = await promoteFeedbackToKnowledge(fb); if (ok) await updateFeedbackStatus(fb.id, "promoted"); }} onJump={(fb) => { setConversationId(fb.conversationId); setShowImproveQueue(false); }} />}
+      {showImproveQueue && user && <ImproveQueueModal feedbackList={Object.values(feedbackByMessageId).sort((a, b) => b.createdAt - a.createdAt)} knowledge={knowledge} onDeleteKnowledge={async (id) => { try { await deleteDoc(doc(services!.db, "knowledge", id)); toast.success("削除しました"); } catch (e) { console.error(e); toast.error("削除に失敗"); } }} onClose={() => setShowImproveQueue(false)} onUpdateStatus={updateFeedbackStatus} onPromoteFeedback={async (fb) => { const ok = await promoteFeedbackToKnowledge(fb); if (ok) await updateFeedbackStatus(fb.id, "promoted"); }} onJump={(fb) => { setConversationId(fb.conversationId); setShowImproveQueue(false); }} />}
     </main>
   );
 }
@@ -1000,6 +1024,19 @@ function KnowledgeModal({ user, knowledge, botSettings, highlightedKnowledgeId, 
     if (!titleText.trim() || !bodyText.trim()) {
       toast.error("タイトルと本文を入力してください");
       return;
+    }
+    // 重複検出（manualのみ・自動分割やAIチャンクは抑制）
+    if (sourceName === "manual") {
+      const similar = findSimilarKnowledge({ title: titleText, body: bodyText }, knowledge, 0.5);
+      if (similar.length > 0) {
+        const top = similar[0];
+        const pct = Math.round(top.similarity * 100);
+        const proceed = window.confirm(`⚠️ 似たナレッジが${similar.length}件あります\n\n最も類似度が高いもの: ${pct}% 一致\n「${top.item.title}」\n\nそのまま登録しますか？\n（キャンセル: 中止 / OK: 重複承知で登録）`);
+        if (!proceed) {
+          toast("登録を中止しました。既存ナレッジを確認してください。");
+          return;
+        }
+      }
     }
     setSaving(true);
     try {
@@ -1357,14 +1394,18 @@ function SettingsModal({ user, settings, setSettings, knowledgeCount, conversati
   );
 }
 
-function ImproveQueueModal({ feedbackList, onClose, onUpdateStatus, onPromoteFeedback, onJump }: {
+function ImproveQueueModal({ feedbackList, knowledge, onDeleteKnowledge, onClose, onUpdateStatus, onPromoteFeedback, onJump }: {
   feedbackList: FeedbackDoc[];
+  knowledge: KnowledgeItem[];
+  onDeleteKnowledge: (id: string) => Promise<void>;
   onClose: () => void;
   onUpdateStatus: (feedbackId: string, status: FeedbackStatus) => Promise<void>;
   onPromoteFeedback: (feedback: FeedbackDoc) => Promise<void>;
   onJump: (feedback: FeedbackDoc) => void;
 }) {
+  const [tab, setTab] = useState<"feedback" | "dedupe">("feedback");
   const [filter, setFilter] = useState<"all" | FeedbackStatus | "down" | "up">("open");
+  const duplicateClusters = useMemo(() => detectDuplicateClusters(knowledge, 0.6), [knowledge]);
   const filtered = useMemo(() => {
     if (filter === "all") return feedbackList;
     if (filter === "down" || filter === "up") return feedbackList.filter((f) => f.rating === filter);
@@ -1395,6 +1436,12 @@ function ImproveQueueModal({ feedbackList, onClose, onUpdateStatus, onPromoteFee
           <button onClick={onClose} className="rounded-md p-1.5 text-neutral-500 transition hover:bg-neutral-100 dark:hover:bg-neutral-800"><X className="h-4 w-4" /></button>
         </div>
 
+        <div className="flex gap-1 border-b border-neutral-100 px-5 py-2 dark:border-neutral-800">
+          <button onClick={() => setTab("feedback")} className={cn("flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition", tab === "feedback" ? "bg-sky-100 text-sky-700 dark:bg-sky-950/60 dark:text-sky-200" : "text-neutral-500 hover:bg-neutral-100 dark:text-neutral-400 dark:hover:bg-neutral-800")}><ClipboardList className="h-3 w-3" />評価フィードバック</button>
+          <button onClick={() => setTab("dedupe")} className={cn("flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition", tab === "dedupe" ? "bg-sky-100 text-sky-700 dark:bg-sky-950/60 dark:text-sky-200" : "text-neutral-500 hover:bg-neutral-100 dark:text-neutral-400 dark:hover:bg-neutral-800")}><Layers className="h-3 w-3" />重複クリーンアップ{duplicateClusters.length > 0 && <span className="ml-1 rounded-full bg-amber-500 px-1.5 text-[10px] font-bold text-white">{duplicateClusters.length}</span>}</button>
+        </div>
+
+        {tab === "feedback" && (<>
         <div className="grid grid-cols-2 gap-2 border-b border-neutral-100 px-5 py-3 text-xs dark:border-neutral-800 sm:grid-cols-5">
           <Stat label="総評価" value={stats.total} />
           <Stat label="未対応" value={stats.open} tone="red" />
@@ -1455,6 +1502,42 @@ function ImproveQueueModal({ feedbackList, onClose, onUpdateStatus, onPromoteFee
             ))
           )}
         </div>
+        </>)}
+        {tab === "dedupe" && (
+          <div className="flex-1 space-y-3 overflow-y-auto p-5">
+            <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs leading-5 text-amber-900 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-100">
+              <p className="font-semibold">🧹 重複ナレッジ クリーンアップ</p>
+              <p className="mt-1">タイトル60%以上一致のクラスタを表示します。ノイズを減らすほどRAG精度が安定します。</p>
+            </div>
+            {duplicateClusters.length === 0 ? (
+              <p className="py-10 text-center text-xs text-neutral-500">✨ 重複は検出されませんでした。クリーンな状態です！</p>
+            ) : (
+              duplicateClusters.map((cluster, idx) => (
+                <div key={cluster.representative.id} className="rounded-xl border border-amber-200 bg-white p-4 text-xs dark:border-amber-900 dark:bg-neutral-900">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-700 dark:bg-amber-900 dark:text-amber-200">クラスタ #{idx + 1}</span>
+                      <p className="mt-2 text-[12px] font-semibold text-neutral-800 dark:text-neutral-200">🟢 代表: {cluster.representative.title}</p>
+                      <p className="mt-1 text-[10px] text-neutral-500">優先{cluster.representative.priority ?? 3} / 信頼{cluster.representative.confidence ?? 3} / 参照{cluster.representative.referenceCount ?? 0}回</p>
+                    </div>
+                  </div>
+                  <p className="mt-3 mb-1 text-[10px] font-semibold text-neutral-500">類似ナレッジ {cluster.duplicates.length}件:</p>
+                  <div className="space-y-1.5">
+                    {cluster.duplicates.map((dup) => (
+                      <div key={dup.item.id} className="flex items-center justify-between gap-2 rounded-md border border-neutral-200 bg-neutral-50 px-2.5 py-1.5 dark:border-neutral-800 dark:bg-neutral-950/60">
+                        <div className="min-w-0 flex-1">
+                          <p className="line-clamp-1 text-[11px] font-medium text-neutral-700 dark:text-neutral-300">{dup.item.title}</p>
+                          <p className="text-[10px] text-amber-700 dark:text-amber-300">類似度 {(dup.similarity * 100).toFixed(0)}% (タイトル{(dup.titleSimilarity * 100).toFixed(0)}% / 本文{(dup.bodySimilarity * 100).toFixed(0)}%)</p>
+                        </div>
+                        <button onClick={() => { if (confirm(`「${dup.item.title}」を削除しますか？`)) void onDeleteKnowledge(dup.item.id); }} className="rounded-md border border-red-200 bg-white px-2 py-1 text-[10px] text-red-600 transition hover:bg-red-50 dark:border-red-900 dark:bg-neutral-900 dark:text-red-300 dark:hover:bg-red-950/40">🗑 削除</button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        )}
       </div>
     </div>
   );
