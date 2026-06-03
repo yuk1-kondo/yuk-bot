@@ -1,5 +1,6 @@
 {
   "hosting": {
+    "site": "yuk-bot-76ccf",
     "public": "out",
     "ignore": [
       "firebase.json",
