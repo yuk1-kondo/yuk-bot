@@ -30,6 +30,7 @@ import {
   Edit3,
   Lightbulb,
   Layers,
+  HelpCircle,
   RotateCw,
   Sparkles,
   FileUp,
@@ -59,7 +60,9 @@ import { computeLightweightRagas, summarizeScore, averageScore } from "@/lib/rag
 import { generateAiChunks, type AiChunkDraft } from "@/lib/ai-chunker";
 import { findSimilarKnowledge, detectDuplicateClusters } from "@/lib/dedupe";
 import { buildSuggestions } from "@/lib/suggest";
-import type { ChatMessage, ConversationDoc, FeedbackDoc, FeedbackRating, FeedbackStatus, KnowledgeItem } from "@/lib/types";
+import { logUserAction } from "@/lib/logger";
+import { generateFollowUpQuestions } from "@/lib/follow-up";
+import type { ChatMessage, ConversationDoc, FeedbackDoc, FeedbackRating, FeedbackStatus, KnowledgeItem, UserActionDoc } from "@/lib/types";
 import { cn, uid } from "@/lib/utils";
 
 type SpeechRecognitionLike = {
@@ -178,6 +181,7 @@ export default function GeminiPrototypeApp() {
   const [highlightedKnowledgeId, setHighlightedKnowledgeId] = useState<string | null>(null);
   const [showImproveQueue, setShowImproveQueue] = useState(false);
   const [feedbackByMessageId, setFeedbackByMessageId] = useState<Record<string, FeedbackDoc>>({});
+  const [userActions, setUserActions] = useState<UserActionDoc[]>([]);
   const [darkMode, setDarkMode] = useState(false);
   const [botSettings, setBotSettings] = useState<BotSettings>(DEFAULT_SETTINGS);
   const abortRef = useRef<AbortController | null>(null);
@@ -275,6 +279,18 @@ export default function GeminiPrototypeApp() {
         map[data.messageId] = { id: snap.id, ...data };
       });
       setFeedbackByMessageId(map);
+    });
+    return () => unsub();
+  }, [user, allowed, services]);
+
+  useEffect(() => {
+    if (!user || !allowed || !services) {
+      setUserActions([]);
+      return;
+    }
+    const q = query(collection(services.db, "userActions"), where("userId", "==", user.uid), orderBy("createdAt", "desc"), limit(200));
+    const unsub = onSnapshot(q, (snapshot) => {
+      setUserActions(snapshot.docs.map((snap) => ({ id: snap.id, ...(snap.data() as Omit<UserActionDoc, "id">) })));
     });
     return () => unsub();
   }, [user, allowed, services]);
@@ -419,6 +435,22 @@ A: ${answer.slice(0, 400)}
           console.warn("auto title failed", error);
         }
       })();
+      // 💭 フォローアップ質問の自動生成（バックグラウンド・非同期）
+      void (async () => {
+        try {
+          const followUps = await generateFollowUpQuestions(text, answer);
+          if (followUps.length === 0 || !cid) return;
+          const msgsRef = collection(services.db, "conversations", cid, "messages");
+          const lastQ = query(msgsRef, orderBy("createdAt", "desc"), limit(1));
+          const snap = await getDocs(lastQ);
+          const last = snap.docs[0];
+          if (last && (last.data().role as string) === "assistant") {
+            await updateDoc(doc(services.db, "conversations", cid, "messages", last.id), { followUps });
+          }
+        } catch (error) {
+          console.warn("follow-up gen failed", error);
+        }
+      })();
     } catch (error) {
       const isAbort =
         (error instanceof DOMException && error.name === "AbortError") ||
@@ -496,6 +528,7 @@ A: ${answer.slice(0, 400)}
       }
       await addDoc(collection(services.db, "feedback"), payload);
       toast.success(rating === "up" ? "👍 評価ありがとう！" : "👎 改善キューに追加しました");
+      void logUserAction(user.uid, rating === "up" ? "feedback_up" : "feedback_down", { conversationId, messageId: message.id });
     } catch (error) {
       console.error("setFeedback failed", error);
       const msg = error instanceof Error ? error.message : String(error);
@@ -531,6 +564,7 @@ A: ${answer.slice(0, 400)}
       updatedAt: now,
     });
     toast.success("回答をナレッジに昇格しました");
+    void logUserAction(user.uid, "knowledge_promote", { context: { from: "answer" }, conversationId, messageId: message.id });
   }
 
   async function promoteFeedbackToKnowledge(feedback: FeedbackDoc): Promise<boolean> {
@@ -581,6 +615,7 @@ A: ${answer.slice(0, 400)}
       }
     }
     toast("🔄 再生成中...");
+    if (user) void logUserAction(user.uid, "answer_regenerate", { conversationId, messageId: lastUserMessage.id });
     await sendMessage(lastUserMessage.content, { skipSaveUser: true, existingConversationId: conversationId });
   }
 
@@ -812,7 +847,7 @@ A: ${answer.slice(0, 400)}
                     <p className="mb-3 inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-sky-600 dark:text-sky-400"><Lightbulb className="h-3 w-3" />ナレッジから質問サジェスト</p>
                     <div className="grid gap-2 sm:grid-cols-2">
                       {suggestions.map((sug, idx) => (
-                        <button key={`${sug.question}-${idx}`} onClick={() => sendMessage(sug.question)} className="rounded-2xl border border-neutral-200 bg-white px-4 py-3 text-left text-sm transition hover:border-sky-300 hover:bg-sky-50 hover:shadow-sm dark:border-neutral-800 dark:bg-neutral-900 dark:hover:bg-sky-950/40">
+                        <button key={`${sug.question}-${idx}`} onClick={() => { if (user) void logUserAction(user.uid, "suggestion_click", { context: { question: sug.question, source: sug.sourceTitle } }); void sendMessage(sug.question); }} className="rounded-2xl border border-neutral-200 bg-white px-4 py-3 text-left text-sm transition hover:border-sky-300 hover:bg-sky-50 hover:shadow-sm dark:border-neutral-800 dark:bg-neutral-900 dark:hover:bg-sky-950/40">
                           <p className="text-neutral-800 dark:text-neutral-100">{sug.question}</p>
                           <p className="mt-1 text-[10px] text-neutral-400">📚 {sug.sourceCategory} / {sug.sourceTitle.slice(0, 30)}</p>
                         </button>
@@ -845,6 +880,8 @@ A: ${answer.slice(0, 400)}
                     onFeedback={setFeedback}
                     onRegenerate={regenerateLastAnswer}
                     isLastAssistant={message.id === lastAssistantId}
+                    onFollowUp={(q) => { if (user) void logUserAction(user.uid, "follow_up_click", { context: { question: q }, conversationId: conversationId || undefined, messageId: message.id }); void sendMessage(q); }}
+                    onCopyLog={() => { if (user) void logUserAction(user.uid, "answer_copy", { conversationId: conversationId || undefined, messageId: message.id }); }}
                   />
                 ));
               })()}
@@ -868,12 +905,12 @@ A: ${answer.slice(0, 400)}
 
       {showKnowledge && user && <KnowledgeModal user={user} knowledge={knowledge} botSettings={botSettings} highlightedKnowledgeId={highlightedKnowledgeId} onClose={() => setShowKnowledge(false)} />}
       {showSettings && user && <SettingsModal user={user} settings={botSettings} setSettings={setBotSettings} knowledgeCount={knowledge.length} conversationCount={conversations.length} onClose={() => setShowSettings(false)} />}
-      {showImproveQueue && user && <ImproveQueueModal feedbackList={Object.values(feedbackByMessageId).sort((a, b) => b.createdAt - a.createdAt)} knowledge={knowledge} onDeleteKnowledge={async (id) => { try { await deleteDoc(doc(services!.db, "knowledge", id)); toast.success("削除しました"); } catch (e) { console.error(e); toast.error("削除に失敗"); } }} onClose={() => setShowImproveQueue(false)} onUpdateStatus={updateFeedbackStatus} onPromoteFeedback={async (fb) => { const ok = await promoteFeedbackToKnowledge(fb); if (ok) await updateFeedbackStatus(fb.id, "promoted"); }} onJump={(fb) => { setConversationId(fb.conversationId); setShowImproveQueue(false); }} />}
+      {showImproveQueue && user && <ImproveQueueModal feedbackList={Object.values(feedbackByMessageId).sort((a, b) => b.createdAt - a.createdAt)} knowledge={knowledge} userActions={userActions} onDeleteKnowledge={async (id) => { try { await deleteDoc(doc(services!.db, "knowledge", id)); toast.success("削除しました"); } catch (e) { console.error(e); toast.error("削除に失敗"); } }} onClose={() => setShowImproveQueue(false)} onUpdateStatus={updateFeedbackStatus} onPromoteFeedback={async (fb) => { const ok = await promoteFeedbackToKnowledge(fb); if (ok) await updateFeedbackStatus(fb.id, "promoted"); }} onJump={(fb) => { setConversationId(fb.conversationId); setShowImproveQueue(false); }} />}
     </main>
   );
 }
 
-function MessageRow({ message, userPhoto, userName, streaming, onPromote, onOpenKnowledge, feedback, onFeedback, onRegenerate, isLastAssistant }: { message: ChatMessage; userPhoto: string | null | undefined; userName: string; streaming?: boolean; onPromote: (message: ChatMessage) => void; onOpenKnowledge: (id: string) => void; feedback?: FeedbackDoc; onFeedback: (message: ChatMessage, rating: FeedbackRating, comment?: string) => Promise<void>; onRegenerate?: () => void; isLastAssistant?: boolean }) {
+function MessageRow({ message, userPhoto, userName, streaming, onPromote, onOpenKnowledge, feedback, onFeedback, onRegenerate, isLastAssistant, onFollowUp, onCopyLog }: { message: ChatMessage; userPhoto: string | null | undefined; userName: string; streaming?: boolean; onPromote: (message: ChatMessage) => void; onOpenKnowledge: (id: string) => void; feedback?: FeedbackDoc; onFeedback: (message: ChatMessage, rating: FeedbackRating, comment?: string) => Promise<void>; onRegenerate?: () => void; isLastAssistant?: boolean; onFollowUp?: (question: string) => void; onCopyLog?: () => void }) {
   const isUser = message.role === "user";
   const citationLinks = (message.citations || []).map((title, index) => ({ title, id: message.citationIds?.[index] }));
   const ragasSummary = summarizeScore(message.ragasScore);
@@ -889,6 +926,7 @@ function MessageRow({ message, userPhoto, userName, streaming, onPromote, onOpen
       await navigator.clipboard.writeText(message.content);
       setCopied(true);
       toast.success("📋 コピーしました");
+      if (onCopyLog) onCopyLog();
       setTimeout(() => setCopied(false), 1500);
     } catch {
       toast.error("コピーに失敗しました");
@@ -971,6 +1009,16 @@ function MessageRow({ message, userPhoto, userName, streaming, onPromote, onOpen
                 <RotateCw className="h-3 w-3" />再生成
               </button>
             )}
+          </div>
+        )}
+        {!isUser && !streaming && message.followUps && message.followUps.length > 0 && onFollowUp && (
+          <div className="mt-4 rounded-xl border border-sky-100 bg-sky-50/50 p-3 dark:border-sky-950/60 dark:bg-sky-950/20">
+            <p className="mb-2 inline-flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-sky-700 dark:text-sky-300"><HelpCircle className="h-3 w-3" />💭 次はこれ聞いてみる？</p>
+            <div className="flex flex-wrap gap-1.5">
+              {message.followUps.map((q, idx) => (
+                <button key={`${q}-${idx}`} onClick={() => onFollowUp(q)} className="rounded-full border border-sky-200 bg-white px-3 py-1.5 text-[11px] text-sky-700 transition hover:border-sky-400 hover:bg-sky-100 hover:shadow-sm dark:border-sky-900 dark:bg-neutral-900 dark:text-sky-300 dark:hover:bg-sky-950/60">{q}</button>
+              ))}
+            </div>
           </div>
         )}
       </div>
@@ -1432,16 +1480,17 @@ function SettingsModal({ user, settings, setSettings, knowledgeCount, conversati
   );
 }
 
-function ImproveQueueModal({ feedbackList, knowledge, onDeleteKnowledge, onClose, onUpdateStatus, onPromoteFeedback, onJump }: {
+function ImproveQueueModal({ feedbackList, knowledge, userActions, onDeleteKnowledge, onClose, onUpdateStatus, onPromoteFeedback, onJump }: {
   feedbackList: FeedbackDoc[];
   knowledge: KnowledgeItem[];
+  userActions: UserActionDoc[];
   onDeleteKnowledge: (id: string) => Promise<void>;
   onClose: () => void;
   onUpdateStatus: (feedbackId: string, status: FeedbackStatus) => Promise<void>;
   onPromoteFeedback: (feedback: FeedbackDoc) => Promise<void>;
   onJump: (feedback: FeedbackDoc) => void;
 }) {
-  const [tab, setTab] = useState<"feedback" | "dedupe">("feedback");
+  const [tab, setTab] = useState<"feedback" | "dedupe" | "actions">("feedback");
   const [filter, setFilter] = useState<"all" | FeedbackStatus | "down" | "up">("open");
   const duplicateClusters = useMemo(() => detectDuplicateClusters(knowledge, 0.6), [knowledge]);
   const filtered = useMemo(() => {
@@ -1477,6 +1526,7 @@ function ImproveQueueModal({ feedbackList, knowledge, onDeleteKnowledge, onClose
         <div className="flex gap-1 border-b border-neutral-100 px-5 py-2 dark:border-neutral-800">
           <button onClick={() => setTab("feedback")} className={cn("flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition", tab === "feedback" ? "bg-sky-100 text-sky-700 dark:bg-sky-950/60 dark:text-sky-200" : "text-neutral-500 hover:bg-neutral-100 dark:text-neutral-400 dark:hover:bg-neutral-800")}><ClipboardList className="h-3 w-3" />評価フィードバック</button>
           <button onClick={() => setTab("dedupe")} className={cn("flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition", tab === "dedupe" ? "bg-sky-100 text-sky-700 dark:bg-sky-950/60 dark:text-sky-200" : "text-neutral-500 hover:bg-neutral-100 dark:text-neutral-400 dark:hover:bg-neutral-800")}><Layers className="h-3 w-3" />重複クリーンアップ{duplicateClusters.length > 0 && <span className="ml-1 rounded-full bg-amber-500 px-1.5 text-[10px] font-bold text-white">{duplicateClusters.length}</span>}</button>
+          <button onClick={() => setTab("actions")} className={cn("flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition", tab === "actions" ? "bg-sky-100 text-sky-700 dark:bg-sky-950/60 dark:text-sky-200" : "text-neutral-500 hover:bg-neutral-100 dark:text-neutral-400 dark:hover:bg-neutral-800")}><Gauge className="h-3 w-3" />アクションログ{userActions.length > 0 && <span className="ml-1 rounded-full bg-neutral-200 px-1.5 text-[10px] font-semibold text-neutral-600 dark:bg-neutral-800 dark:text-neutral-300">{userActions.length}</span>}</button>
         </div>
 
         {tab === "feedback" && (<>
@@ -1574,6 +1624,46 @@ function ImproveQueueModal({ feedbackList, knowledge, onDeleteKnowledge, onClose
                 </div>
               ))
             )}
+          </div>
+        )}
+        {tab === "actions" && (
+          <div className="flex-1 space-y-3 overflow-y-auto p-5">
+            <div className="rounded-xl border border-sky-200 bg-sky-50 p-4 text-xs leading-5 text-sky-900 dark:border-sky-900 dark:bg-sky-950/30 dark:text-sky-100">
+              <p className="font-semibold">📊 ユーザーアクションログ（最新200件）</p>
+              <p className="mt-1">パーソナライズ・理解度推定・Agentic化の基盤データです。</p>
+            </div>
+            {(() => {
+              const counts: Record<string, number> = {};
+              for (const a of userActions) counts[a.type] = (counts[a.type] || 0) + 1;
+              const entries = Object.entries(counts).sort((a, b) => b[1] - a[1]);
+              if (entries.length === 0) return <p className="py-10 text-center text-xs text-neutral-500">まだアクションログがありません</p>;
+              return (
+                <>
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                    {entries.map(([type, n]) => (
+                      <div key={type} className="rounded-lg border border-neutral-200 bg-white px-3 py-2 dark:border-neutral-800 dark:bg-neutral-900">
+                        <p className="text-[10px] text-neutral-500">{type}</p>
+                        <p className="mt-0.5 text-lg font-bold text-sky-600 dark:text-sky-300">{n}</p>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="mt-4 space-y-1.5">
+                    <p className="text-[10px] font-semibold uppercase tracking-wider text-neutral-500">直近アクション</p>
+                    {userActions.slice(0, 30).map((a) => (
+                      <div key={a.id} className="rounded-md border border-neutral-100 bg-neutral-50 px-3 py-2 text-[11px] dark:border-neutral-800 dark:bg-neutral-950/60">
+                        <div className="flex items-center justify-between">
+                          <span className="font-mono font-semibold text-sky-700 dark:text-sky-300">{a.type}</span>
+                          <span className="text-[10px] text-neutral-400">{new Date(a.createdAt).toLocaleString("ja-JP")}</span>
+                        </div>
+                        {a.context && Object.keys(a.context).length > 0 && (
+                          <p className="mt-1 line-clamp-1 text-neutral-500">{JSON.stringify(a.context)}</p>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </>
+              );
+            })()}
           </div>
         )}
       </div>

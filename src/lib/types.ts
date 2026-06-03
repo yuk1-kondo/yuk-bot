@@ -8,6 +8,7 @@ export type ChatMessage = {
   citationIds?: string[];
   ragasScore?: RagasScore;
   feedbackId?: string;
+  followUps?: string[];
   createdAt: number;
 };
 
@@ -69,4 +70,29 @@ export type FeedbackDoc = {
   status: FeedbackStatus;
   createdAt: number;
   updatedAt: number;
+};
+
+export type UserActionType =
+  | "suggestion_click"
+  | "follow_up_click"
+  | "answer_copy"
+  | "answer_regenerate"
+  | "knowledge_promote"
+  | "feedback_up"
+  | "feedback_down"
+  | "knowledge_view"
+  | "knowledge_delete"
+  | "knowledge_create"
+  | "ai_chunk_run"
+  | "dedupe_delete";
+
+export type UserActionDoc = {
+  id: string;
+  userId: string;
+  type: UserActionType;
+  context?: Record<string, unknown>; // 自由形式メタデータ（質問テキスト・対象ID等）
+  conversationId?: string;
+  messageId?: string;
+  knowledgeId?: string;
+  createdAt: number;
 };

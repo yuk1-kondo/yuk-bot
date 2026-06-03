@@ -46,5 +46,11 @@ service cloud.firestore {
       allow create: if isAllowedUser() && request.resource.data.userId == request.auth.uid;
       allow update, delete: if isAllowedUser() && resource.data.userId == request.auth.uid;
     }
+
+    match /userActions/{actionId} {
+      allow read: if isAllowedUser() && resource.data.userId == request.auth.uid;
+      allow create: if isAllowedUser() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if false;
+    }
   }
 }
