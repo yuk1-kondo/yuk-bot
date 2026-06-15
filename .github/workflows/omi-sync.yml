@@ -29,8 +29,8 @@ jobs:
       - name: Checkout Omi repo (source data)
         uses: actions/checkout@v4
         with:
-          repository: ${{ secrets.OMI_REPO }}        # 例: "yuk1-kondo/omi-data" (private可)
-          token: ${{ secrets.OMI_REPO_TOKEN }}        # private repoならPAT、publicなら省略可
+          # public リポジトリ前提。private にする場合は token: 入力で PAT を渡すこと
+          repository: ${{ secrets.OMI_REPO || 'yuk1-kondo/omi_diary' }}
           path: omi-source
           ref: ${{ secrets.OMI_REPO_REF || 'main' }}
           fetch-depth: 1
